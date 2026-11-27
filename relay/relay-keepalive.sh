@@ -9,6 +9,10 @@
 # 只做"活着"这件事，不管别的；输出到日志，不刷屏。
 set -uo pipefail
 
+# cron 的 PATH 只有 /usr/local/*:/usr/bin，本机 node 在 /var/apps 下，
+# 不补 PATH 的话 daemon 找不到 node，保活永远失败。
+export PATH="/var/apps/nodejs_v24/target/bin:/vol1/@apphome/fn-deepseek-harness/.npm-global/bin:${PATH:-/usr/local/bin:/usr/bin:/bin}"
+
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DAEMON="$DIR/relay-daemon.sh"
 STATE="${RELAY_KEEPALIVE_LOG:-${DIR}/keepalive.log}"

@@ -13,7 +13,21 @@ PID_FILE="${TMPDIR:-/tmp}/li-agent-relay.pid"
 LOG_FILE="${RELAY_LOG:-${DIR}/relay.log}"
 PORT="${RELAY_PORT:-19490}"
 DSH_PORT="${DSH_PORT:-3080}"
-NODE_BIN="${NODE_BIN:-node}"
+# node 路径必须写成绝对路径或探测：cron 的 PATH 只有 /usr/local/*:/usr/bin，
+# 而本机 node 在 /var/apps/nodejs_v24/target/bin/ 下——只写 "node" 时
+# 保活 cron 永远拉不起来（这是"没有自动重启"的真实原因）。
+resolve_node() {
+  if [ -n "${NODE_BIN:-}" ] && [ -x "${NODE_BIN}" ]; then return; fi
+  local c
+  for c in \
+    /var/apps/nodejs_v24/target/bin/node \
+    /vol1/@apphome/fn-deepseek-harness/.npm-global/bin/node \
+    /usr/local/bin/node /usr/bin/node; do
+    [ -x "$c" ] && { NODE_BIN="$c"; return; }
+  done
+  NODE_BIN="$(command -v node 2>/dev/null || true)"
+}
+resolve_node
 
 # 先加载同目录 .env（deploy.sh 生成）。
 # 漏掉这步时直接跑 relay-daemon.sh 会拿不到端口等配置，跟 deploy.sh 起出来的实例行为不一致。

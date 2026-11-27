@@ -14,7 +14,23 @@ WatchAI.apk · minSdk 23 · targetSdk 30 · standalone Wear app
 
 ## ✨ 功能
 
-### 💬 DeepSeek Chat（SSE 流式对话）
+### 💬 DeepSeek Chat（手表本地直连官方 API，v0.5）
+
+**不经过电脑**：手表直接用 `https://api.deepseek.com` 跟模型对话。
+电脑关机、中继没起、IPv6 变了，都不影响聊天。
+
+- 模型：`deepseek-flash`（V4.1-Flash，日常够用）/ `deepseek-v4-pro`（推理更强）
+- **联网搜索**：每条消息先调 `POST /v1/tools/search` 拿实时结果再喂给模型，
+  所以能答"今天天气""谁是今年冠军"这类问题（默认开启，可关）
+- **深度思考**：`thinking:{type:enabled}` + `reasoning_effort:high`，
+  思考链与正文分离推送
+- 流式逐字输出，显示 t/s 与首字延迟
+- 历史存手表本地（官方 API 无状态，messages 由客户端维护）
+
+首次使用填一次 API Key（`sk-` 开头，在 platform.deepseek.com 创建），
+之后不用再管。
+
+### 💬 DeepSeek Chat（旧版说明，已废弃）
 - 直连电脑中继上的 DeepSeek 网页会话，**逐字流式输出**
 - **联网搜索默认开启**：能回答实时类问题（天气、新闻、赛况）
 - **深度思考可切**：DeepSeek V3（快速回答）/ R1（深度思考）真实模型切换

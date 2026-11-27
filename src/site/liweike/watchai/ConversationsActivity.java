@@ -125,24 +125,23 @@ public class ConversationsActivity extends ListScreen {
     // ---------- 打开与删除 ----------
 
     /** 新建真实 DeepSeek 会话：/api/ds/new 拿 chatId。 */
+    /**
+     * 新建纯对话。
+     *
+     * 走本地：chatId 在手表上生成，对话历史也存在手表里，
+     * 完全不依赖电脑中继（中继只服务 Harness 那条"指挥电脑"的线）。
+     */
     private void newRealDsChat() {
-        Net.get(this).apiPost("/api/ds/new", new JSONObject(), (ok, value, error) -> {
-            if (isFinishing() || isDestroyed()) return;
-            if (ok && value != null && value.optBoolean("ok", false)) {
-                String chatId = value.optString("chatId", "");
-                if (chatId.isEmpty()) { toast("创建失败"); return; }
-                String label = "新对话 · " + new java.text.SimpleDateFormat("HH:mm", java.util.Locale.US).format(new java.util.Date());
-                Store.addConvo(this, this.scope, label, chatId);
-                Intent it = new Intent(this, ChatActivity.class);
-                it.putExtra("mode", "ds");
-                it.putExtra("chatId", chatId);
-                it.putExtra("title", "Chat");
-                startActivity(it);
-                overridePendingTransition(android.R.anim.fade_in, android.R.anim.fade_out);
-            } else {
-                toast(error == null || error.isEmpty() ? "创建失败（未登录？）" : error);
-            }
-        });
+        String chatId = java.util.UUID.randomUUID().toString();
+        String label = "新对话 · " + new java.text.SimpleDateFormat("HH:mm", java.util.Locale.US)
+                .format(new java.util.Date());
+        Store.addConvo(this, this.scope, label, chatId);
+        Intent it = new Intent(this, ChatActivity.class);
+        it.putExtra("mode", "ds");
+        it.putExtra("chatId", chatId);
+        it.putExtra("title", "Chat");
+        startActivity(it);
+        overridePendingTransition(android.R.anim.fade_in, android.R.anim.fade_out);
     }
 
     /** 打开有真实 chatId 的本地历史对话。 */

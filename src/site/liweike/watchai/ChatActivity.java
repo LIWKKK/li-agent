@@ -80,6 +80,7 @@ public class ChatActivity extends ListScreen {
         this.mode = getIntent().getStringExtra("mode");
         this.sessionId = getIntent().getStringExtra("sessionId");
         this.chatId = getIntent().getStringExtra("chatId");
+        if (this.chatId == null) this.chatId = "";
         if (this.mode == null) this.mode = "ds";
         this.isNew = getIntent().getBooleanExtra("isNew", false);
         String stringExtra = getIntent().getStringExtra("title");
@@ -147,6 +148,11 @@ public class ChatActivity extends ListScreen {
         this.input.setPadding(Ui.px(22.0f), 0, Ui.px(18.0f), 0);
         this.input.setGravity(16);
         this.input.setSingleLine(true);
+        // 单行输入框里 ENTER 默认只换行、不触发 onEditorAction，
+        // 必须显式声明 imeOptions=actionSend，软键盘上才会出现"发送"键。
+        this.input.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_SEND);
+        this.input.setInputType(android.text.InputType.TYPE_CLASS_TEXT
+                | android.text.InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
         this.input.setImeOptions(268435460);
         this.input.setOnEditorActionListener(new TextView.OnEditorActionListener() { // from class: site.liweike.watchai.ChatActivity.4
             @Override // android.widget.TextView.OnEditorActionListener
@@ -156,6 +162,15 @@ public class ChatActivity extends ListScreen {
                 }
                 ChatActivity.this.send();
                 return true;
+            }
+        });
+        this.input.setOnKeyListener(new View.OnKeyListener() {
+            @Override public boolean onKey(View v, int keyCode, KeyEvent event) {
+                if (keyCode == KeyEvent.KEYCODE_ENTER && event.getAction() == KeyEvent.ACTION_DOWN) {
+                    ChatActivity.this.send();
+                    return true;
+                }
+                return false;
             }
         });
         this.stage.addView(this.input, Ui.fl(232.0f, 52.0f, 51, 89.0f, 364.0f));
@@ -171,7 +186,10 @@ public class ChatActivity extends ListScreen {
             }
         });
         Ui.pressable(this.send);
+        // 注意：必须在输入框之后 addView，否则会被输入框盖住点不到
+        // （壳原来的顺序导致发送按钮 100% 点不中，只能靠键盘回车）
         this.stage.addView(this.send, Ui.fl(48.0f, 48.0f, 51, 329.0f, 366.0f));
+        this.send.bringToFront();
         this.input.addTextChangedListener(new TextWatcher() { // from class: site.liweike.watchai.ChatActivity.6
             @Override // android.text.TextWatcher
             public void beforeTextChanged(CharSequence charSequence, int i, int i2, int i3) {
@@ -550,22 +568,28 @@ public class ChatActivity extends ListScreen {
                 startPolling();
             });
         } else {
-            JSONObject body = new JSONObject();
-            try {
-                body.put("chatId", this.chatId);
-                body.put("text", strTrim);
-                body.put("thinking", this.model == 1);
-                body.put("search", true);
-            } catch (Exception ignored) { }
+            // Chat 模式：手表本地直连 DeepSeek 官方 API，不经过电脑中继。
+            // 中继只服务 Harness（指挥电脑上的 Agent），纯对话没必要绕那一圈。
+            if (!DsDirect.hasKey(this)) {
+                this.busy = false;
+                showKeyDialog();
+                return;
+            }
             final long t0 = SystemClock.elapsedRealtime();
             final String text = strTrim;
-            final TextView tv = addMsg(this.model == 1 ? "正在思考…" : "···", false);
+            final TextView tv = addMsg("···", false);
             final StringBuilder acc = new StringBuilder();
-            Net.get(this).stream("/api/ds/send", body, new Net.Stream() {
+
+            // 历史：本地存的最近若干条（不含本条）
+            JSONArray history = localHistory();
+
+            DsDirect.get().chat(this, history, text, this.model == 1, new DsDirect.Stream() {
                 @Override public void onDelta(String delta) {
                     if (acc.length() == 0) {
                         ChatActivity.this.lastFirstMs = SystemClock.elapsedRealtime() - t0;
-                        if ("正在思考…".contentEquals(tv.getText())) tv.setText("");
+                        if ("···".contentEquals(tv.getText()) || "正在思考…".contentEquals(tv.getText())) {
+                            tv.setText("");
+                        }
                     }
                     acc.append(delta);
                     tv.setText(acc.toString());
@@ -575,12 +599,12 @@ public class ChatActivity extends ListScreen {
                     ChatActivity.this.refreshChips();
                 }
                 @Override public void onThink(String think) {
-                    if (acc.length() == 0 && tv.length() == 0) {
+                    if (acc.length() == 0) {
                         tv.setText("正在思考…");
                         ChatActivity.this.scrollDown();
                     }
                 }
-                @Override public void onDone() {
+                @Override public void onDone(String full) {
                     ChatActivity.this.busy = false;
                     ChatActivity.this.totalOut += ChatActivity.tokens(acc.toString());
                     ChatActivity.this.lastDurMs = SystemClock.elapsedRealtime() - t0;
@@ -590,7 +614,7 @@ public class ChatActivity extends ListScreen {
                 }
                 @Override public void onError(String error) {
                     ChatActivity.this.busy = false;
-                    tv.setText(acc.length() == 0 ? "出错：" + error : ((Object) acc) + "\n（" + error + "）");
+                    tv.setText(acc.length() == 0 ? "出错：" + error : acc + "\n（" + error + "）");
                 }
             });
         }
@@ -666,6 +690,72 @@ public class ChatActivity extends ListScreen {
     }
 
     /** 消息写入本地（ds 模式），key 是 chatId。 */
+    /** 取本地历史消息，组装成官方 API 的 messages 格式（最近 20 条）。 */
+    private JSONArray localHistory() {
+        JSONArray out = new JSONArray();
+        if (chatId.isEmpty()) return out;
+        try {
+            JSONArray list = new JSONArray(getSharedPreferences("li", 0)
+                    .getString("ds_msg_" + chatId, "[]"));
+            int start = Math.max(0, list.length() - 20);
+            for (int i = start; i < list.length(); i++) {
+                JSONObject m = list.optJSONObject(i);
+                if (m == null) continue;
+                String t = m.optString("text", "");
+                if (t.isEmpty()) continue;
+                out.put(new JSONObject()
+                        .put("role", "user".equals(m.optString("role", "")) ? "user" : "assistant")
+                        .put("content", t));
+            }
+        } catch (Exception ignored) { }
+        return out;
+    }
+
+    /** 没配 API Key 时弹出来让用户填。 */
+    private void showKeyDialog() {
+        final EditText input = new EditText(this);
+        input.setHint("sk-...");
+        input.setText(DsDirect.apiKey(this));
+        input.setTextSize(14.0f);
+        input.setSingleLine(true);
+        input.setPadding(Ui.px(16.0f), Ui.px(12.0f), Ui.px(16.0f), Ui.px(12.0f));
+        input.setBackground(Ui.card(14.0f));
+        input.setTextColor(Ui.TEXT);
+        input.setHintTextColor(Ui.SUB);
+
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(1);
+        box.setPadding(Ui.px(20.0f), Ui.px(16.0f), Ui.px(20.0f), Ui.px(16.0f));
+        box.addView(Ui.text(this, "填 DeepSeek API Key", 20.0f, Ui.TEXT, "sans-serif-medium"));
+        box.addView(Ui.text(this, "在 platform.deepseek.com 创建，只需填一次",
+                15.0f, Ui.SUB, "sans-serif"));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
+        lp.topMargin = Ui.px(12.0f);
+        box.addView(input, lp);
+
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(0);
+        row.setGravity(16);
+        LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(-1, -2);
+        rowLp.topMargin = Ui.px(14.0f);
+        box.addView(row, rowLp);
+
+        TextView save = Ui.text(this, "保存", 17.0f, Ui.A1, "sans-serif-medium");
+        save.setPadding(Ui.px(18.0f), Ui.px(10.0f), Ui.px(18.0f), Ui.px(10.0f));
+        save.setBackground(Ui.card(12.0f));
+        save.setOnClickListener(v -> {
+            String key = input.getText().toString().trim();
+            if (!key.startsWith("sk-")) {
+                toast("Key 格式不对，应该以 sk- 开头");
+                return;
+            }
+            DsDirect.setApiKey(this, key);
+            closeOverlay();
+            toast("已保存，再发一次试试");
+        });
+        row.addView(save);
+    }
+
     private void appendLocal(String role, String text) {
         if (text == null || text.isEmpty() || chatId.isEmpty()) return;
         try {

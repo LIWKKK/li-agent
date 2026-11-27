@@ -1,238 +1,352 @@
-// DeepSeek 网页版通道：登录态、会话列表、SSE 流式对话。
-// PoW：官方 WASM sha3 求解器（wasm/ 下，与网页版逐字节相同）。
-// 协议事实（2026-10 实测）：challenge === SHA3(salt + '_' + expire_at + '_' + answer)
-// 请求头 X-Ds-Pow-Response = base64(JSON{algorithm,challenge,salt,answer,signature,target_path})
-import { readFileSync, writeFileSync, rmSync } from 'node:fs'
-import { join } from 'node:path'
-import { solvePow, powHeaderValue } from './pow.mjs'
+// DeepSeek 通道 —— 官方 API 版。
+//
+// 2026-11 替换背景：旧版是抓 chat.deepseek.com 网页版（要网页令牌 + PoW 签名 +
+// 解析 JSON-Patch 事件流），脆弱且随时被上游改挂。DeepSeek 已正式开放应用 API，
+// 直接走 https://api.deepseek.com 更稳，且白送了三个新能力：
+//
+//   POST /v1/tools/search   联网搜索（返回带 title/url/summary 的结果数组）
+//   POST /v1/tools/fetch    读任意 URL 的正文
+//   POST /v1/files          文件上传
+//
+// 对外接口（给手表）保持不变：/api/ds/status、/new、/send、/stop。
+// 新增 /api/ds/search、/api/ds/fetch 两个直通口。
+//
+// 会话由本地维护：官方 API 无状态，messages 数组存在 state 文件里。
 
-const BASE = 'https://chat.deepseek.com/api/v0'
-// 上游有请求指纹校验：只带 authorization + user-agent 会被判为 Request Blocked。
-// 必须补齐 sec-ch-ua / sec-fetch-* / accept-language 这一整套浏览器头，
-// 否则 create_pow_challenge 直接返回 HTML 拦截页（对照实测确认）。
-const CLIENT_HEADERS = {
-  'accept': '*/*',
-  'accept-language': 'zh-CN,zh;q=0.9',
-  'x-app-version': '2.7.0',
-  'x-client-platform': 'web',
-  'x-client-version': '2.7.0',
-  'origin': 'https://chat.deepseek.com',
-  'referer': 'https://chat.deepseek.com/',
-  'sec-ch-ua': '"Chromium";v="131", "Not_A Brand";v="24"',
-  'sec-ch-ua-mobile': '?0',
-  'sec-ch-ua-platform': '"Windows"',
-  'sec-fetch-dest': 'empty',
-  'sec-fetch-mode': 'cors',
-  'sec-fetch-site': 'same-origin',
-  'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'node:fs'
+import { join } from 'node:path'
+
+const API_BASE = 'https://api.deepseek.com'
+const API_MODELS = ['deepseek-flash', 'deepseek-v4-pro']
+const MODEL_LABELS = {
+  'deepseek-flash': 'DeepSeek-V4.1-Flash',
+  'deepseek-v4-pro': 'DeepSeek-V4-Pro',
 }
+
+const safeStr = (v) => (typeof v === 'string' ? v : '')
 
 function json(res, status, payload) {
   const body = JSON.stringify(payload)
-  res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'content-length': Buffer.byteLength(body) })
+  res.writeHead(status, {
+    'content-type': 'application/json; charset=utf-8',
+    'content-length': Buffer.byteLength(body),
+    'cache-control': 'no-store',
+  })
   res.end(body)
 }
 
-const safeNum = (v) => (typeof v === 'number' && Number.isSafeInteger(v) && v >= 0 ? v : 0)
-const safeStr = (v) => (typeof v === 'string' ? v : '')
-
-
+function readBody(req, limit = 1024 * 1024) {
+  return new Promise((resolve) => {
+    const chunks = []
+    let size = 0
+    req.on('data', (d) => { size += d.length; if (size <= limit) chunks.push(d) })
+    req.on('end', () => {
+      if (size === 0) return resolve({})
+      try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8'))) } catch { resolve(null) }
+    })
+    req.on('error', () => resolve(null))
+  })
+}
 
 export class DeepSeekChannel {
   constructor(stateFile, log) {
     this.stateFile = stateFile
-    this.log = log
-    this.token = undefined
-    this.user = undefined
-    this.streams = new Map() // chatId -> AbortController
-
-  }
-
-  /** 本次进程内新建/使用过的会话（上游历史接口不可用时的兜底列表）。 */
-  recentChats() {
-    if (this.recent === undefined) this.recent = new Map()
-    return [...this.recent.entries()].map(([id, title]) => ({ id, title, updatedAt: Date.now() }))
-  }
-
-  rememberChat(id, title) {
-    if (this.recent === undefined) this.recent = new Map()
-    if (id === '') return
-    this.recent.set(id, title === '' ? '新对话' : title)
+    this.log = log ?? (() => {})
+    this.apiKey = undefined
+    this.chats = new Map()      // chatId -> { messages: [...], title, createdAt }
+    this.streams = new Map()    // chatId -> AbortController
+    this.restore()
   }
 
   restore() {
     try {
-      const parsed = JSON.parse(readFileSync(this.stateFile, 'utf8'))
-      if (typeof parsed?.token === 'string' && parsed.token !== '') {
-        this.token = parsed.token
-        this.user = parsed.user ?? undefined
-        this.log('已恢复 DeepSeek 网页版令牌')
+      if (existsSync(this.stateFile)) {
+        const data = JSON.parse(readFileSync(this.stateFile, 'utf8'))
+        this.apiKey = safeStr(data.apiKey) || undefined
+        for (const [id, chat] of Object.entries(data.chats ?? {})) {
+          this.chats.set(id, chat)
+        }
       }
-    } catch { /* 未配置 */ }
+    } catch (error) {
+      this.log('恢复 DeepSeek 状态失败：' + String(error?.message ?? error))
+    }
+    // 状态文件里没有 key 时，退回读 DSH 的凭据文件 / 环境变量
+    if (this.apiKey === undefined) this.apiKey = this.keyFromCredentials()
+  }
+
+  /**
+   * 从 DSH 凭据里取 DeepSeek API Key。
+   *
+   * 优先环境变量（部署脚本可直接注入），其次 .credentials.yaml 的 refs.DEEPSEEK_API_KEY。
+   * 只做最小解析：不为一个键值去引 yaml 依赖。
+   */
+  keyFromCredentials() {
+    const fromEnv = safeStr(process.env.DEEPSEEK_API_KEY).trim()
+    if (fromEnv !== '') return fromEnv
+    const home = process.env.DSH_HOME ?? ''
+    const paths = [
+      home === '' ? '' : join(home, '.credentials.yaml'),
+      join(process.env.HOME ?? '', '.credentials.yaml'),
+    ].filter((p) => p !== '')
+    for (const path of paths) {
+      try {
+        if (!existsSync(path)) continue
+        const text = readFileSync(path, 'utf8')
+        const match = /DEEPSEEK_API_KEY\s*:\s*["']?(sk-[A-Za-z0-9]+)["']?/.exec(text)
+        if (match !== null) return match[1]
+      } catch { /* 继续试下一个 */ }
+    }
+    return undefined
   }
 
   save() {
     try {
-      if (this.token === undefined) { rmSync(this.stateFile, { force: true }); return }
-      writeFileSync(this.stateFile, JSON.stringify({ version: 1, token: this.token, user: this.user ?? null }, null, 2), { mode: 0o600 })
-    } catch (error) { this.log('保存 DeepSeek 令牌失败：' + error.message) }
+      mkdirSync(join(this.stateFile, '..'), { recursive: true })
+      const chats = {}
+      for (const [id, chat] of this.chats) chats[id] = chat
+      writeFileSync(
+        this.stateFile,
+        JSON.stringify({ apiKey: this.apiKey, chats }, null, 2),
+        { mode: 0o600 },
+      )
+    } catch (error) {
+      this.log('保存 DeepSeek 状态失败：' + String(error?.message ?? error))
+    }
   }
 
+  headers() {
+    return {
+      authorization: 'Bearer ' + this.apiKey,
+      'content-type': 'application/json',
+    }
+  }
+
+  /** 官方 API 调用（非流式）。 */
   async api(path, options = {}) {
-    if (this.token === undefined) throw new Error('尚未登录 DeepSeek（先粘贴 userToken）')
-    const headers = { ...CLIENT_HEADERS, authorization: 'Bearer ' + this.token, ...options.headers }
-    if (options.body !== undefined) headers['content-type'] = 'application/json'
-    const response = await fetch(BASE + path, { ...options, headers, signal: options.signal })
-    const text = await response.text()
-    if (text.charCodeAt(0) === 0x3c) throw new Error('上游返回了 HTML（可能被限流，稍后再试）')
-    let parsed
-    try { parsed = JSON.parse(text) } catch { throw new Error('上游响应不是 JSON：HTTP ' + response.status) }
-    if (parsed?.code !== 0) throw new Error('DeepSeek 错误 ' + parsed?.code + ': ' + (parsed?.msg ?? ''))
-    if (parsed?.data?.biz_code !== undefined && parsed.data.biz_code !== 0) {
-      throw new Error('DeepSeek 业务错误：' + (parsed.data.biz_msg ?? parsed.data.biz_code))
-    }
-    return parsed.data
-  }
-
-  /** 取一道 PoW 题并解出请求头值。targetPath 必须是完整 API 路径。 */
-  async powHeader(targetPath) {
-    const data = await this.api('/chat/create_pow_challenge', {
-      method: 'POST',
-      body: JSON.stringify({ target_path: targetPath }),
+    if (this.apiKey === undefined) throw new Error('还没配置 DeepSeek API Key')
+    const response = await fetch(API_BASE + path, {
+      method: options.method ?? 'GET',
+      headers: this.headers(),
+      body: options.body,
+      signal: options.signal,
     })
-    // 实测层级：data(=parsed.data) → biz_data → challenge 才是题对象。
-    // 兼容几种常见包裹形态，避免上游改层级就整条断掉。
-    const task = data?.biz_data?.challenge ?? data?.challenge ?? data?.biz_data ?? data
-    if (task === undefined || task === null || task.challenge === undefined) {
-      throw new Error('上游没有返回 PoW 挑战（可能被限流）')
+    if (!response.ok) {
+      const text = await response.text().catch(() => '')
+      throw new Error('上游 HTTP ' + response.status + (text === '' ? '' : '：' + text.slice(0, 160)))
     }
-    const solved = {
-      algorithm: String(task.algorithm ?? 'DeepSeekHashV1'),
-      challenge: String(task.challenge),
-      salt: String(task.salt ?? ''),
-      difficulty: Number(task.difficulty ?? 0),
-      expire_at: Number(task.expire_at ?? 0),
-      signature: String(task.signature ?? ''),
-      target_path: String(task.target_path ?? targetPath),
-    }
-    return powHeaderValue(solved, solvePow(solved))
+    return response.json()
   }
 
   status() {
-    return { ok: true, loggedIn: this.token !== undefined, nickname: safeStr(this.user?.nickname) || safeStr(this.user?.email), models: [
-      { id: 'deepseek-chat', name: 'DeepSeek V3' },
-      { id: 'deepseek-reasoner', name: 'DeepSeek R1（深度思考）' },
-    ] }
+    return {
+      ok: true,
+      loggedIn: this.apiKey !== undefined,
+      nickname: '',
+      models: API_MODELS.map((id) => ({ id, name: MODEL_LABELS[id] ?? id })),
+    }
+  }
+
+  newChatId() {
+    return globalThis.crypto?.randomUUID?.() ?? String(Date.now()) + '-' + Math.random().toString(16).slice(2)
   }
 
   async handle(req, res, path, method) {
-    try { await this.route(req, res, path, method) }
-    catch (error) {
-      if (!res.headersSent) json(res, 200, { ok: false, error: error.message })
-      else if (!res.writableEnded) { res.write('data: ' + JSON.stringify({ type: 'error', message: error.message }) + '\n\n'); res.end() }
+    try {
+      await this.route(req, res, path, method)
+    } catch (error) {
+      if (!res.headersSent) json(res, 200, { ok: false, error: String(error?.message ?? error) })
+      else if (!res.writableEnded) {
+        res.write('data: ' + JSON.stringify({ type: 'error', message: String(error?.message ?? error) }) + '\n\n')
+        res.end()
+      }
     }
   }
 
   async route(req, res, path, method) {
-    if (path === '/api/ds/status' && method === 'GET') { json(res, 200, this.status()); return }
+    // ---------- 状态 ----------
+    if (path === '/api/ds/status' && method === 'GET') {
+      json(res, 200, this.status())
+      return
+    }
+
+    // ---------- 配置 API Key ----------
     if (path === '/api/ds/token' && method === 'POST') {
-      const body = await new Promise((resolve) => { const c = []; req.on('data', (d) => c.push(d)); req.on('end', () => { try { resolve(JSON.parse(Buffer.concat(c).toString('utf8'))) } catch { resolve(null) } }) })
-      const token = String(body?.token ?? '').trim()
-      if (token === '') { json(res, 200, { ok: false, error: '请先粘贴令牌' }); return }
-      const previous = this.token
-      this.token = token
+      const body = await readBody(req)
+      const key = safeStr(body?.token).trim()
+      if (key === '') { json(res, 200, { ok: false, error: '请先粘贴 API Key' }); return }
+      const previous = this.apiKey
+      this.apiKey = key
       try {
-        const data = await this.api('/users/current', { method: 'GET' })
-        this.user = data?.user ?? undefined
+        const data = await this.api('/v1/models')
+        const count = Array.isArray(data?.data) ? data.data.length : 0
         this.save()
-        json(res, 200, { ok: true, loggedIn: true, nickname: safeStr(this.user?.nickname) || safeStr(this.user?.email) })
+        json(res, 200, { ok: true, loggedIn: true, nickname: '', modelCount: count })
       } catch (error) {
-        this.token = previous
-        json(res, 200, { ok: false, error: '令牌无效：' + error.message })
+        this.apiKey = previous
+        json(res, 200, { ok: false, error: 'Key 无效：' + String(error?.message ?? error) })
       }
       return
     }
+
     if (path === '/api/ds/logout' && method === 'POST') {
-      this.token = undefined; this.user = undefined; this.save()
+      this.apiKey = undefined
+      this.save()
       json(res, 200, { ok: true })
       return
     }
-    if (path === '/api/ds/chats' && method === 'GET') {
-      // 上游历史列表接口对第三方调用恒返回 HTML 反爬页，这里降级为空列表：
-      // 手表端仍可"新建对话"正常聊天，只是看不到历史记录。
-      // 服务端暂存本次进程内创建的会话，至少让刚聊过的能再进去。
-      try {
-        const data = await this.api('/chat_session/fetch_list', { method: 'POST', body: JSON.stringify({}) })
-        const list = Array.isArray(data?.biz_data) ? data.biz_data
-          : (Array.isArray(data?.biz_data?.chat_sessions) ? data.biz_data.chat_sessions : [])
-        const chats = list.map((item) => ({
-          id: safeStr(item?.chat_session_id ?? item?.id),
-          title: safeStr(item?.title) || '未命名对话',
-          updatedAt: safeNum(item?.update_time ?? item?.updated_at),
-        })).filter((c) => c.id !== '').slice(0, 60)
-        json(res, 200, { ok: true, chats: chats.length > 0 ? chats : this.recentChats() })
-      } catch {
-        json(res, 200, { ok: true, chats: this.recentChats(), degraded: true })
-      }
-      return
-    }
+
+    // ---------- 新建会话 ----------
     if (path === '/api/ds/new' && method === 'POST') {
-      const data = await this.api('/chat_session/create', { method: 'POST', body: JSON.stringify({}) })
-      // 实测形状：biz_data.chat_session.id（不是 chat_session_id）
-      const chatId = safeStr(data?.biz_data?.chat_session?.id) || safeStr(data?.biz_data?.chat_session_id)
-      if (chatId === '') throw new Error('创建失败：上游没有返回会话 id')
-      this.rememberChat(chatId, '新对话')
+      const chatId = this.newChatId()
+      this.chats.set(chatId, { messages: [], title: '', createdAt: Date.now() })
+      this.save()
       json(res, 200, { ok: true, chatId })
       return
     }
-    if (path === '/api/ds/stop' && method === 'POST') {
-      const body = await new Promise((resolve) => { const c = []; req.on('data', (d) => c.push(d)); req.on('end', () => { try { resolve(JSON.parse(Buffer.concat(c).toString('utf8'))) } catch { resolve(null) } }) })
-      const chatId = String(body?.chatId ?? '')
-      const controller = this.streams.get(chatId)
-      if (controller !== undefined) controller.abort()
-      try { await this.api('/chat_session/stop_streaming', { method: 'POST', body: JSON.stringify({ chat_session_id: chatId }) }) } catch { /* 上游可能已停 */ }
+
+    // ---------- 删除会话 ----------
+    if (path === '/api/ds/delete' && method === 'POST') {
+      const body = await readBody(req)
+      const chatId = safeStr(body?.chatId)
+      if (chatId !== '') { this.chats.delete(chatId); this.save() }
       json(res, 200, { ok: true })
       return
     }
+
+    // ---------- 停止 ----------
+    if (path === '/api/ds/stop' && method === 'POST') {
+      const body = await readBody(req)
+      const chatId = safeStr(body?.chatId)
+      const controller = this.streams.get(chatId)
+      if (controller !== undefined) controller.abort()
+      json(res, 200, { ok: true })
+      return
+    }
+
+    // ---------- 联网搜索（直通 /v1/tools/search）----------
+    if (path === '/api/ds/search' && method === 'POST') {
+      const body = await readBody(req)
+      const query = safeStr(body?.query).trim()
+      if (query === '') { json(res, 200, { ok: false, error: '缺少 query' }); return }
+      try {
+        const data = await this.api('/v1/tools/search', {
+          method: 'POST',
+          body: JSON.stringify({ query }),
+        })
+        json(res, 200, { ok: true, query, results: data?.results ?? [] })
+      } catch (error) {
+        json(res, 200, { ok: false, error: String(error?.message ?? error) })
+      }
+      return
+    }
+
+    // ---------- 读 URL（直通 /v1/tools/fetch）----------
+    if (path === '/api/ds/fetch' && method === 'POST') {
+      const body = await readBody(req)
+      const url = safeStr(body?.url).trim()
+      if (url === '') { json(res, 200, { ok: false, error: '缺少 url' }); return }
+      try {
+        const data = await this.api('/v1/tools/fetch', {
+          method: 'POST',
+          body: JSON.stringify({ url }),
+        })
+        json(res, 200, { ok: true, url, content: safeStr(data?.content) })
+      } catch (error) {
+        json(res, 200, { ok: false, error: String(error?.message ?? error) })
+      }
+      return
+    }
+
+    // ---------- 主对话（SSE 流式）----------
     if (path === '/api/ds/send' && method === 'POST') {
-      const body = await new Promise((resolve) => { const c = []; req.on('data', (d) => c.push(d)); req.on('end', () => { try { resolve(JSON.parse(Buffer.concat(c).toString('utf8'))) } catch { resolve(null) } }) })
-      const chatId = String(body?.chatId ?? '')
-      const text = String(body?.text ?? '')
+      const body = await readBody(req)
+      const chatId = safeStr(body?.chatId)
+      const text = safeStr(body?.text)
       if (chatId === '' || text.trim() === '') throw new Error('缺少 chatId 或 text')
-      // PoW 的 target_path 必须是完整 API 路径（含 /api/v0 前缀），
-      // 传 '/chat/completion' 上游会返回 INVALID_TARGET_PATH。
-      const pow = await this.powHeader('/api/v0/chat/completion')
+
+      const chat = this.chats.get(chatId) ?? { messages: [], title: '', createdAt: Date.now() }
+      this.chats.set(chatId, chat)
+
+      const thinking = body?.thinking === true
+      const search = body?.search !== false   // 默认开搜索
+      const model = API_MODELS.includes(safeStr(body?.model)) ? safeStr(body.model) : API_MODELS[0]
+
       const controller = new AbortController()
       this.streams.set(chatId, controller)
-      res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-store', 'connection': 'keep-alive' })
-      const write = (frame) => { if (!res.writableEnded) { try { res.write('data: ' + JSON.stringify(frame) + '\n\n') } catch { /* ignore */ } } }
-      // 心跳：思考阶段可能静默一分钟以上
-      const beat = setInterval(() => { if (!res.writableEnded) { try { res.write(': ping\n\n') } catch { /* ignore */ } } }, 15000)
+      res.writeHead(200, {
+        'content-type': 'text/event-stream; charset=utf-8',
+        'cache-control': 'no-store',
+        'connection': 'keep-alive',
+      })
+      const write = (frame) => {
+        if (!res.writableEnded) {
+          try { res.write('data: ' + JSON.stringify(frame) + '\n\n') } catch { /* ignore */ }
+        }
+      }
+      const beat = setInterval(() => {
+        if (!res.writableEnded) { try { res.write(': ping\n\n') } catch { /* ignore */ } }
+      }, 15000)
       beat.unref?.()
+
       try {
-        const response = await fetch(BASE + '/chat/completion', {
+        // 联网搜索：先搜，再把结果作为上下文注入（官方 chat API 不内置搜索）
+        const messages = chat.messages.slice(-20)
+        if (search) {
+          write({ type: 'think', text: '正在联网搜索…' })
+          try {
+            const found = await this.api('/v1/tools/search', {
+              method: 'POST',
+              body: JSON.stringify({ query: text }),
+              signal: controller.signal,
+            })
+            const results = (found?.results ?? []).slice(0, 5)
+            if (results.length > 0) {
+              const ctx = results
+                .map((r, i) => `[${i + 1}] ${safeStr(r.title)}\n${safeStr(r.summary).slice(0, 500)}\n来源：${safeStr(r.url)}`)
+                .join('\n\n')
+              messages.push({
+                role: 'system',
+                content: '以下是实时联网搜索结果，请据此回答，并在引用处标注来源编号：\n\n' + ctx,
+              })
+              write({ type: 'think', text: '找到 ' + results.length + ' 条实时结果' })
+            }
+          } catch (error) {
+            if (error.name === 'AbortError') throw error
+            write({ type: 'think', text: '搜索失败，改用模型自身知识回答' })
+          }
+        }
+
+        messages.push({ role: 'user', content: text })
+
+        const payload = {
+          model,
+          messages,
+          stream: true,
+          stream_options: { include_usage: true },
+        }
+        if (thinking) {
+          payload.thinking = { type: 'enabled' }
+          payload.reasoning_effort = safeStr(body?.effort) || 'high'
+        }
+
+        const response = await fetch(API_BASE + '/chat/completions', {
           method: 'POST',
-          headers: {
-            ...CLIENT_HEADERS,
-            authorization: 'Bearer ' + this.token,
-            'content-type': 'application/json',
-            'x-ds-pow-response': pow,
-            'accept': 'text/event-stream',
-          },
-          body: JSON.stringify({
-            chat_session_id: chatId,
-            prompt: text,
-            ref_file_ids: [],
-            thinking_enabled: body?.thinking === true,
-            search_enabled: body?.search === true,
-          }),
+          headers: { ...this.headers(), accept: 'text/event-stream' },
+          body: JSON.stringify(payload),
           signal: controller.signal,
         })
-        if (response.status !== 200) throw new Error('上游 HTTP ' + response.status)
+        if (!response.ok) {
+          const detail = await response.text().catch(() => '')
+          throw new Error('上游 HTTP ' + response.status + (detail === '' ? '' : '：' + detail.slice(0, 200)))
+        }
+
         const reader = response.body.getReader()
         const decoder = new TextDecoder()
         let buffer = ''
+        let answer = ''
+        let reasoning = ''
         let done = false
+
         while (!done) {
           const { value, done: streamDone } = await reader.read()
           if (streamDone) break
@@ -241,42 +355,36 @@ export class DeepSeekChannel {
           buffer = lines.pop() ?? ''
           for (const line of lines) {
             const trimmed = line.trim()
-            // event: 行是事件名，不是数据，跳过（否则会被当 JSON 解析失败）
-            if (trimmed.startsWith('event:')) {
-              if (trimmed.slice(6).trim() === 'close') { done = true; break }
-              continue
-            }
+            if (trimmed === '' || trimmed.startsWith(':')) continue
             if (!trimmed.startsWith('data:')) continue
-            const payload = trimmed.slice(5).trim()
-            if (payload === '[DONE]') { done = true; break }
+            const raw = trimmed.slice(5).trim()
+            if (raw === '[DONE]') { done = true; break }
             let event
-            try { event = JSON.parse(payload) } catch { continue }
-            // 上游是 JSON-Patch 风格（实测，与 OpenAI 的 choices/delta 完全不同）：
-            //   {"v":"文字"}                                    → 正文增量
-            //   {"p":"response/fragments/-1/content","o":"APPEND","v":"字"} → 正文追加
-            //   {"p":"response","o":"BATCH","v":[...]}          → 批量状态
-            //   {"p":"response/status","o":"SET","v":"FINISHED"} → 结束
-            //   event: close                                    → 关闭
-            if (typeof event?.v === 'string') { write({ type: 'delta', text: event.v }); continue }
-            const patchPath = typeof event?.p === 'string' ? event.p : ''
-            if (patchPath !== '') {
-              if (patchPath.includes('content') && event?.o === 'APPEND' && typeof event.v === 'string') {
-                write({ type: 'delta', text: event.v })
-                continue
-              }
-              if (patchPath === 'response/status' && event?.v === 'FINISHED') { done = true; break }
-              if (patchPath === 'response') continue
-              continue
+            try { event = JSON.parse(raw) } catch { continue }
+            const delta = event?.choices?.[0]?.delta
+            if (delta === undefined) continue
+            // 思考链单独发，手表可选择显示
+            if (typeof delta.reasoning_content === 'string' && delta.reasoning_content !== '') {
+              reasoning += delta.reasoning_content
+              write({ type: 'think', text: delta.reasoning_content })
             }
-            // event: close / title / update_session 等控制事件
-            if (event?.content !== undefined && event?.request_message_id === undefined) continue
-            if (event?.request_message_id !== undefined) continue
+            if (typeof delta.content === 'string' && delta.content !== '') {
+              answer += delta.content
+              write({ type: 'delta', text: delta.content })
+            }
           }
         }
+
+        // 落盘会话（官方 API 无状态，历史必须自己存）
+        chat.messages.push({ role: 'user', content: text })
+        chat.messages.push({ role: 'assistant', content: answer })
+        if (chat.title === '') chat.title = text.slice(0, 30)
+        this.save()
+
         write({ type: 'done' })
       } catch (error) {
         if (error.name === 'AbortError') write({ type: 'done' })
-        else write({ type: 'error', message: error.message })
+        else write({ type: 'error', message: String(error?.message ?? error) })
       } finally {
         clearInterval(beat)
         this.streams.delete(chatId)
@@ -284,6 +392,7 @@ export class DeepSeekChannel {
       }
       return
     }
+
     json(res, 404, { ok: false, error: '未知 DeepSeek 接口' })
   }
 }
